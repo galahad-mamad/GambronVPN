@@ -3,6 +3,7 @@ package com.galahad.gambronvpn.core
 
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.Inet4Address
@@ -159,18 +160,35 @@ object DataPlaneProbe {
     }
 
 
-    fun extractDnsARecord(ipPacket: ByteArray, expectedPort: Int, expectedTxId: Int): ByteArray? {
+    fun extractDnsARecord(
+        ipPacket: ByteArray,
+        expectedPort: Int,
+        expectedTxId: Int,
+        expectedLocalIp: ByteArray? = null,
+        expectedServerIp: ByteArray? = null,
+        expectedServerPort: Int? = null
+    ): ByteArray? {
         if (ipPacket.size < 20) return null
         val version = (ipPacket[0].toInt() ushr 4) and 0x0F
         if (version != 4) return null
         val ihl = (ipPacket[0].toInt() and 0x0F) * 4
         if (ihl < 20 || ipPacket[9].toInt() != 17 || ipPacket.size < ihl + 8 + 12) return null
+        val totalLen = ((ipPacket[2].toInt() and 0xFF) shl 8) or (ipPacket[3].toInt() and 0xFF)
+        if (totalLen < ihl + 8 + 12 || totalLen > ipPacket.size) return null
+        val srcPort = ((ipPacket[ihl].toInt() and 0xFF) shl 8) or (ipPacket[ihl + 1].toInt() and 0xFF)
         val dstPort = ((ipPacket[ihl + 2].toInt() and 0xFF) shl 8) or (ipPacket[ihl + 3].toInt() and 0xFF)
         if (dstPort != expectedPort) return null
+        if (expectedServerPort != null && srcPort != expectedServerPort) return null
+        if (expectedServerIp != null && !ipv4Matches(ipPacket, 12, expectedServerIp)) return null
+        if (expectedLocalIp != null && !ipv4Matches(ipPacket, 16, expectedLocalIp)) return null
 
         val dnsOffset = ihl + 8
         val txId = ((ipPacket[dnsOffset].toInt() and 0xFF) shl 8) or (ipPacket[dnsOffset + 1].toInt() and 0xFF)
         if (txId != expectedTxId) return null
+
+        val flags = ((ipPacket[dnsOffset + 2].toInt() and 0xFF) shl 8) or (ipPacket[dnsOffset + 3].toInt() and 0xFF)
+        if ((flags and 0x8000) == 0) return null
+        if ((flags and 0x000F) != 0) return null
 
         val qdCount = ((ipPacket[dnsOffset + 4].toInt() and 0xFF) shl 8) or (ipPacket[dnsOffset + 5].toInt() and 0xFF)
         val anCount = ((ipPacket[dnsOffset + 6].toInt() and 0xFF) shl 8) or (ipPacket[dnsOffset + 7].toInt() and 0xFF)
@@ -196,6 +214,265 @@ object DataPlaneProbe {
             pos += rdLen
         }
         return null
+    }
+
+
+    private fun ipv4Matches(packet: ByteArray, offset: Int, ip: ByteArray): Boolean {
+        if (ip.size != 4 || offset < 0 || offset + 4 > packet.size) return false
+        return packet[offset] == ip[0] &&
+            packet[offset + 1] == ip[1] &&
+            packet[offset + 2] == ip[2] &&
+            packet[offset + 3] == ip[3]
+    }
+
+
+    suspend fun verifyRealInternet(
+        localIpv4: ByteArray,
+        sendPacket: (ByteArray) -> Unit,
+        incomingPackets: Channel<ByteArray>,
+        timeoutMs: Long = 5_000L
+    ): Int? = withTimeoutOrNull(timeoutMs) {
+        val started = System.nanoTime()
+        val probeTarget = byteArrayOf(1, 1, 1, 1)
+        val dnsSport = Random.nextInt(20_000, 55_000)
+        val dnsTxId = Random.nextInt(1, 65535)
+        val dnsQuery = buildDnsProbePacket(
+            srcIpv4 = localIpv4,
+            dstIpv4 = probeTarget,
+            labels = listOf("cloudflare", "com"),
+            queryId = dnsTxId,
+            srcPort = dnsSport
+        )
+
+        var dnsOk = false
+        var lastDnsSend = 0L
+        while (!dnsOk) {
+            val now = System.currentTimeMillis()
+            if (now - lastDnsSend >= 500L) {
+                sendPacket(dnsQuery)
+                lastDnsSend = now
+            }
+            val pkt = withTimeoutOrNull(250L) { incomingPackets.receive() }
+            if (pkt != null) {
+                dnsOk = extractDnsARecord(
+                    ipPacket = pkt,
+                    expectedPort = dnsSport,
+                    expectedTxId = dnsTxId,
+                    expectedLocalIp = localIpv4,
+                    expectedServerIp = probeTarget,
+                    expectedServerPort = 53
+                ) != null
+            }
+        }
+        android.util.Log.i("GambronProbe", "dns ok after ${(System.nanoTime() - started) / 1_000_000L}ms")
+
+        val remotePort = 443
+        val tcpSport = Random.nextInt(20_000, 55_000)
+        val clientSeq = Random.nextLong(100_000L, 1_500_000_000L)
+        val syn = buildIpv4TcpPacket(
+            srcIp = localIpv4,
+            dstIp = probeTarget,
+            srcPort = tcpSport,
+            dstPort = remotePort,
+            seqNum = clientSeq,
+            ackNum = 0L,
+            flags = TCP_SYN
+        )
+
+        var elapsed: Int? = null
+        var lastSynSend = 0L
+        while (elapsed == null) {
+            val now = System.currentTimeMillis()
+            if (now - lastSynSend >= 500L) {
+                sendPacket(syn)
+                lastSynSend = now
+            }
+            val pkt = withTimeoutOrNull(250L) { incomingPackets.receive() } ?: continue
+            if (!ipv4Matches(pkt, 12, probeTarget) || !ipv4Matches(pkt, 16, localIpv4)) continue
+            val tcp = parseTcpSegment(pkt, tcpSport, remotePort) ?: continue
+            if ((tcp.flags and TCP_RST) != 0) return@withTimeoutOrNull null
+            if ((tcp.flags and (TCP_SYN or TCP_ACK)) == (TCP_SYN or TCP_ACK) && tcp.ack == clientSeq + 1L) {
+                elapsed = ((System.nanoTime() - started) / 1_000_000L).toInt().coerceAtLeast(1)
+            }
+        }
+        android.util.Log.i("GambronProbe", "tcp ok after ${elapsed}ms")
+        elapsed
+    }
+
+
+    suspend fun verifyBulkData(
+        localIpv4: ByteArray,
+        sendPacket: (ByteArray) -> Unit,
+        incomingPackets: Channel<ByteArray>,
+        timeoutMs: Long = 9_000L,
+        minBytes: Int = 32 * 1024
+    ): Int? = withTimeoutOrNull(timeoutMs) {
+        val started = System.nanoTime()
+        val dnsServer = IRONCLAD_DNS_DST
+        val dnsSport = Random.nextInt(20_000, 55_000)
+        val dnsTxId = Random.nextInt(1, 65535)
+        val dnsQuery = buildDnsProbePacket(
+            srcIpv4 = localIpv4,
+            dstIpv4 = dnsServer,
+            labels = listOf("speed", "cloudflare", "com"),
+            queryId = dnsTxId,
+            srcPort = dnsSport
+        )
+
+        var target: ByteArray? = null
+        var lastDnsSend = 0L
+        while (target == null) {
+            val now = System.currentTimeMillis()
+            if (now - lastDnsSend >= 500L) {
+                sendPacket(dnsQuery)
+                lastDnsSend = now
+            }
+            val pkt = withTimeoutOrNull(250L) { incomingPackets.receive() } ?: continue
+            target = extractDnsARecord(
+                ipPacket = pkt,
+                expectedPort = dnsSport,
+                expectedTxId = dnsTxId,
+                expectedLocalIp = localIpv4,
+                expectedServerIp = dnsServer,
+                expectedServerPort = 53
+            )
+        }
+
+        val remoteIp = target
+        android.util.Log.i("GambronProbe", "bulk dns ok")
+        val remotePort = 80
+        val tcpSport = Random.nextInt(20_000, 55_000)
+        val clientSeq = Random.nextLong(100_000L, 1_400_000_000L)
+        val syn = buildIpv4TcpPacket(
+            srcIp = localIpv4,
+            dstIp = remoteIp,
+            srcPort = tcpSport,
+            dstPort = remotePort,
+            seqNum = clientSeq,
+            ackNum = 0L,
+            flags = TCP_SYN
+        )
+
+        var serverNext = -1L
+        var lastSynSend = 0L
+        while (serverNext < 0) {
+            val now = System.currentTimeMillis()
+            if (now - lastSynSend >= 500L) {
+                sendPacket(syn)
+                lastSynSend = now
+            }
+            val pkt = withTimeoutOrNull(250L) { incomingPackets.receive() } ?: continue
+            if (!ipv4Matches(pkt, 12, remoteIp) || !ipv4Matches(pkt, 16, localIpv4)) continue
+            val tcp = parseTcpSegment(pkt, tcpSport, remotePort) ?: continue
+            if ((tcp.flags and TCP_RST) != 0) return@withTimeoutOrNull null
+            if ((tcp.flags and (TCP_SYN or TCP_ACK)) == (TCP_SYN or TCP_ACK) && tcp.ack == clientSeq + 1L) {
+                serverNext = tcp.seq + 1L
+            }
+        }
+
+        var clientNext = clientSeq + 1L
+        android.util.Log.i("GambronProbe", "bulk tcp established")
+        val request = (
+            "GET /__down?bytes=65536 HTTP/1.1\r\n" +
+                "Host: speed.cloudflare.com\r\n" +
+                "Connection: close\r\n" +
+                "User-Agent: gambron-probe\r\n\r\n"
+            ).toByteArray(StandardCharsets.US_ASCII)
+        val requestPacket = buildIpv4TcpPacket(
+            srcIp = localIpv4,
+            dstIp = remoteIp,
+            srcPort = tcpSport,
+            dstPort = remotePort,
+            seqNum = clientNext,
+            ackNum = serverNext,
+            flags = TCP_ACK or TCP_PSH,
+            payload = request
+        )
+        sendPacket(requestPacket)
+        clientNext += request.size
+
+        val received = ByteArrayOutputStream(80 * 1024)
+        var headerEnd = -1
+        var statusOk = false
+        var lastRequestSend = System.currentTimeMillis()
+
+        while (true) {
+            val pkt = withTimeoutOrNull(300L) { incomingPackets.receive() }
+            if (pkt == null) {
+                if (System.currentTimeMillis() - lastRequestSend >= 1_200L && received.size() == 0) {
+                    sendPacket(requestPacket)
+                    lastRequestSend = System.currentTimeMillis()
+                }
+                continue
+            }
+            if (!ipv4Matches(pkt, 12, remoteIp) || !ipv4Matches(pkt, 16, localIpv4)) continue
+            val tcp = parseTcpSegment(pkt, tcpSport, remotePort) ?: continue
+            if ((tcp.flags and TCP_RST) != 0) return@withTimeoutOrNull null
+            if (tcp.payload.isNotEmpty()) {
+                if (tcp.seq != serverNext) {
+                    sendPacket(
+                        buildIpv4TcpPacket(
+                            srcIp = localIpv4,
+                            dstIp = remoteIp,
+                            srcPort = tcpSport,
+                            dstPort = remotePort,
+                            seqNum = clientNext,
+                            ackNum = serverNext,
+                            flags = TCP_ACK
+                        )
+                    )
+                    continue
+                }
+                received.write(tcp.payload)
+                serverNext += tcp.payload.size
+                if (headerEnd < 0) {
+                    val text = received.toString(StandardCharsets.US_ASCII.name())
+                    val idx = text.indexOf("\r\n\r\n")
+                    if (idx >= 0) {
+                        headerEnd = idx + 4
+                        val firstLine = text.substringBefore("\r\n").trim()
+                        android.util.Log.i("GambronProbe", "bulk status: $firstLine")
+                        statusOk = firstLine.startsWith("HTTP/1.1 200") || firstLine.startsWith("HTTP/1.0 200")
+                        if (!statusOk) return@withTimeoutOrNull null
+                    } else if (received.size() > 16 * 1024) {
+                        return@withTimeoutOrNull null
+                    }
+                }
+                sendPacket(
+                    buildIpv4TcpPacket(
+                        srcIp = localIpv4,
+                        dstIp = remoteIp,
+                        srcPort = tcpSport,
+                        dstPort = remotePort,
+                        seqNum = clientNext,
+                        ackNum = serverNext,
+                        flags = TCP_ACK
+                    )
+                )
+                if (headerEnd >= 0 && received.size() - headerEnd >= minBytes) {
+                    val elapsed = ((System.nanoTime() - started) / 1_000_000L).toInt().coerceAtLeast(1)
+                    android.util.Log.i(
+                        "GambronProbe",
+                        "bulk ok ${received.size() - headerEnd}B in ${elapsed}ms"
+                    )
+                    sendPacket(
+                        buildIpv4TcpPacket(
+                            srcIp = localIpv4,
+                            dstIp = remoteIp,
+                            srcPort = tcpSport,
+                            dstPort = remotePort,
+                            seqNum = clientNext,
+                            ackNum = serverNext,
+                            flags = TCP_FIN or TCP_ACK
+                        )
+                    )
+                    return@withTimeoutOrNull elapsed
+                }
+            }
+            if ((tcp.flags and TCP_FIN) != 0) return@withTimeoutOrNull null
+        }
+        @Suppress("UNREACHABLE_CODE")
+        null
     }
 
 

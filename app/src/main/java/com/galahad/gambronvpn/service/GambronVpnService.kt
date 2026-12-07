@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import com.galahad.gambronvpn.MainActivity
 import com.galahad.gambronvpn.R
 import com.galahad.gambronvpn.core.Certificates
+import com.galahad.gambronvpn.core.DataPlaneProbe
 import com.galahad.gambronvpn.core.EndpointScanner
 import com.galahad.gambronvpn.core.Http2Tunnel
 import com.galahad.gambronvpn.core.Http3Tunnel
@@ -34,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
@@ -56,6 +58,17 @@ class GambronVpnService : VpnService() {
 
     @Volatile
     private var tunnel: MasqueTunnel? = null
+
+    @Volatile
+    private var activeSni: String? = null
+
+    private val stalledSnis = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    @Volatile
+    private var probeChannel: Channel<ByteArray>? = null
+
+    @Volatile
+    private var probeActive = false
 
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
@@ -184,6 +197,31 @@ class GambronVpnService : VpnService() {
                 updateNotification("Gambron", "${active.protocolName} • $activeEndpoint")
                 startTunReader(pfd, active, settings.mtu)
                 startMetrics(active)
+                val probe = Channel<ByteArray>(capacity = 64)
+                probeChannel = probe
+                probeActive = true
+                scope.launch {
+                    val sniAtConnect = activeSni
+                    val verified = runCatching {
+                        withTimeoutOrNull(9_000L) {
+                            DataPlaneProbe.verifyBulkData(
+                                localIpv4 = DataPlaneProbe.parseIpv4Bytes(account.ipv4),
+                                sendPacket = { pkt -> active.sendPacket(pkt, pkt.size) },
+                                incomingPackets = probe,
+                                timeoutMs = 8_000L
+                            )
+                        }
+                    }.getOrNull() != null
+                    probeActive = false
+                    if (probeChannel === probe) probeChannel = null
+                    if (tunnel !== active || tearingDown.get()) return@launch
+                    if (!verified && sniAtConnect != null) {
+                        Log.w(TAG, "No real end-to-end data on $sniAtConnect, rotating SNI")
+                        stalledSnis.add(sniAtConnect)
+                        GambronState.setPhase(Phase.CONNECTING, "دادهٔ واقعی برقرار نشد؛ تلاش با دامنهٔ دیگر…")
+                        startSession(null)
+                    }
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -285,7 +323,7 @@ class GambronVpnService : VpnService() {
                 protectDatagramSocket = { socket -> protect(socket) }
             )
             try {
-                t.connect({ onPacketFromTunnel(it) }, { err -> onTunnelLost(err) })
+                t.connect({ onPacketFromTunnel(it) }, { err -> onTunnelLost(t, err) })
             } catch (t2: Throwable) {
                 runCatching { t.close() }
                 throw t2
@@ -305,7 +343,7 @@ class GambronVpnService : VpnService() {
                 protectSocket = { socket -> protect(socket) }
             )
             try {
-                t.connect({ onPacketFromTunnel(it) }, { err -> onTunnelLost(err) })
+                t.connect({ onPacketFromTunnel(it) }, { err -> onTunnelLost(t, err) })
             } catch (t2: Throwable) {
                 runCatching { t.close() }
                 throw t2
@@ -315,15 +353,19 @@ class GambronVpnService : VpnService() {
 
 
         var lastError: Throwable? = null
-        for ((index, sni) in MasqueTlsConfig.sniCandidates(settings.sni).withIndex()) {
+        val base = MasqueTlsConfig.sniCandidates(settings.sni).take(10).toMutableList()
+        val bad = stalledSnis.toSet()
+        val good = base.filter { it !in bad }
+        val badOnes = base.filter { it in bad }
+        val candidates = (good + badOnes).take(10)
+        for ((index, sni) in candidates.withIndex()) {
+            Log.i(TAG, "Trying SNI $sni ($index) on $endpoint")
             val h2Timeout = if (index == 0) 6_000L else 4_000L
             val h3Timeout = if (index == 0) 5_000L else 3_500L
             try {
-                return when (settings.protocolMode) {
+                val connectedTunnel = when (settings.protocolMode) {
                     ProtocolMode.H3 -> h3(sni, h3Timeout)
                     ProtocolMode.H2 -> h2(sni, h2Timeout)
-
-
                     ProtocolMode.AUTO -> try {
                         h2(sni, h2Timeout)
                     } catch (t: Throwable) {
@@ -331,21 +373,58 @@ class GambronVpnService : VpnService() {
                         h3(sni, h3Timeout)
                     }
                 }
+                activeSni = sni
+                return connectedTunnel
             } catch (t: Throwable) {
                 Log.w(TAG, "MASQUE connect failed on $sni: ${t.message}")
                 lastError = t
             }
         }
-        throw IOException(
-            "اتصال MASQUE برقرار نشد: ${lastError?.message ?: "خطای نامشخص"}",
-            lastError
-        )
+
+        Log.w(TAG, "Primary SNI candidates failed, scanning SNI list...")
+        val scanPool = MasqueTlsConfig.sniCandidates(settings.sni).distinct()
+        val healthy = runCatching {
+            EndpointScanner.findWorkingSnis(
+                account = account,
+                snis = scanPool,
+                endpointHint = endpoint,
+                limit = 3
+            )
+        }.getOrDefault(emptyList())
+        for (r in healthy) {
+            val sni = r.sni
+            try {
+                val connectedTunnel = when (settings.protocolMode) {
+                    ProtocolMode.H3 -> h3(sni, 4_000L)
+                    ProtocolMode.H2 -> h2(sni, 5_000L)
+                    ProtocolMode.AUTO -> try {
+                        h2(sni, 5_000L)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "HTTP/2 failed on $sni, trying HTTP/3: ${t.message}")
+                        h3(sni, 4_000L)
+                    }
+                }
+                activeSni = sni
+                stalledSnis.clear()
+                return connectedTunnel
+            } catch (t: Throwable) {
+                Log.w(TAG, "MASQUE connect failed on scanned SNI $sni: ${t.message}")
+                lastError = t
+            }
+        }
+
+        throw IOException("MASQUE connect failed: ${lastError?.message ?: "no route"}", lastError)
     }
 
     private val tunOutput = AtomicReference<FileOutputStream?>(null)
     private val tunWriteLock = Any()
 
     private fun onPacketFromTunnel(packet: ByteArray) {
+        val probe = probeChannel
+        if (probe != null) {
+            probe.trySend(packet)
+            if (probeActive) return
+        }
         val out = tunOutput.get() ?: return
         if (!isValidIpPacket(packet)) return
         try {
@@ -356,11 +435,12 @@ class GambronVpnService : VpnService() {
         }
     }
 
-    private fun onTunnelLost(err: Throwable?) {
+    private fun onTunnelLost(source: MasqueTunnel, err: Throwable?) {
         if (tearingDown.get()) return
+        if (tunnel !== source) return
         Log.w(TAG, "Tunnel lost: ${err?.message}")
         scope.launch {
-            GambronState.setError(err?.message?.let { "اتصال قطع شد: $it" } ?: "اتصال قطع شد")
+            GambronState.setError(err?.message?.let { "Connection lost: $it" } ?: "Connection lost")
             teardown(keepState = true)
         }
     }
@@ -495,6 +575,8 @@ class GambronVpnService : VpnService() {
     }
 
     private fun cleanupTunnel() {
+        probeChannel = null
+        probeActive = false
         runCatching { tunnel?.close() }
         tunnel = null
         tunOutput.set(null)

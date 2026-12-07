@@ -2,6 +2,7 @@ package com.galahad.gambronvpn.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -346,7 +347,9 @@ private fun SniField(
             onSettingsChange(settings.copy(sni = it.trim()))
         },
         modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
+        singleLine = false,
+        minLines = 1,
+        maxLines = 4,
         placeholder = { Text("خودکار (پیشنهادی)", color = GambronColors.TextMuted, fontSize = 12.sp) },
         textStyle = androidx.compose.ui.text.TextStyle(
             fontSize = 13.sp,
@@ -385,10 +388,8 @@ private fun SniField(
     }
     if (state.sniTestResults.isNotEmpty()) {
         Spacer(Modifier.height(10.dp))
-        val manualMode = text.isNotBlank()
-        state.sniTestResults.forEachIndexed { index, r ->
+        state.sniTestResults.forEachIndexed { _, r ->
             val color = if (r.ok) GambronColors.Success else GambronColors.Danger
-            val label = if (manualMode) r.sni else "گزینهٔ ${index + 1}"
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -396,11 +397,15 @@ private fun SniField(
                     .clip(RoundedCornerShape(10.dp))
                     .background(color.copy(alpha = 0.08f))
                     .border(1.dp, color.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
+                    .clickable {
+                        text = r.sni
+                        onSettingsChange(settings.copy(sni = r.sni))
+                    }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    if (r.ok) "سالم" else "خطا",
+                    if (r.ok) "OK" else "FAIL",
                     color = color,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
@@ -408,9 +413,9 @@ private fun SniField(
                 )
                 Spacer(Modifier.width(6.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(label, color = GambronColors.TextPrimary, fontSize = 11.sp, fontFamily = if (manualMode) FontFamily.Monospace else FontFamily.Default)
+                    Text(r.sni, color = GambronColors.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     Text(
-                        if (r.pingMs != null) "${r.message} • ${r.pingMs}ms" else r.message,
+                        if (r.pingMs != null) "${r.message} - ${r.pingMs}ms" else r.message,
                         color = GambronColors.TextMuted,
                         fontSize = 10.sp
                     )
@@ -418,13 +423,6 @@ private fun SniField(
             }
         }
     }
-    Spacer(Modifier.height(6.dp))
-    Text(
-        "تست واقعی است: اتصال MASQUE و دریافت دیتای DNS بررسی می‌شود؛ فقط «وصل شد» کافی نیست.",
-        color = GambronColors.TextMuted,
-        fontSize = 10.sp,
-        lineHeight = 16.sp
-    )
 }
 
 @Composable

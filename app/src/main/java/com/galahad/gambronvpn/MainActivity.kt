@@ -26,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.galahad.gambronvpn.core.EndpointScanner
 import com.galahad.gambronvpn.core.MasqueTlsConfig
+import com.galahad.gambronvpn.core.WarpRegistrar
 import com.galahad.gambronvpn.data.GambronStore
 import com.galahad.gambronvpn.service.GambronState
 import com.galahad.gambronvpn.service.GambronVpnService
@@ -33,7 +34,9 @@ import com.galahad.gambronvpn.service.Phase
 import com.galahad.gambronvpn.service.SniTestResult
 import com.galahad.gambronvpn.ui.GambronApp
 import com.galahad.gambronvpn.ui.GambronTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -173,22 +176,40 @@ class MainActivity : ComponentActivity() {
             .onFailure { Toast.makeText(this, "برنامهٔ تلگرام نصب نیست.", Toast.LENGTH_LONG).show() }
     }
 
+
+
     private fun testSni(input: String) {
-        val snis = MasqueTlsConfig.sniCandidates(input).take(6)
+        val manual = MasqueTlsConfig.parseSniList(input)
+        val snis = when {
+            manual.size > 1 -> manual
+            manual.size == 1 -> MasqueTlsConfig.sniCandidates(manual.first()).take(8)
+            else -> MasqueTlsConfig.SNI_WHITELIST
+        }
         if (snis.isEmpty()) return
         if (GambronState.runtime.value.sniTesting) return
         GambronState.setSniTesting(true)
+        GambronState.setSniTestResults(emptyList())
         lifecycleScope.launch {
             try {
-                val account = store.loadAccount()
-                val endpoint = store.preferredEndpoint() ?: GambronStore.DEFAULT_ENDPOINT
-                val results = EndpointScanner.testSnis(account, snis, endpoint).map {
-                    SniTestResult(it.sni, it.ok, it.message, it.pingMs)
+                var account = store.loadAccount()
+                if (account == null) {
+                    account = withContext(Dispatchers.IO) {
+                        WarpRegistrar.register().getOrThrow()
+                    }
+                    store.saveAccount(account)
+                    GambronState.setAccount(account.deviceId, account.createdAt)
                 }
-                GambronState.setSniTestResults(results)
+                val endpoint = store.preferredEndpoint()
+                val soFar = java.util.Collections.synchronizedList(mutableListOf<SniTestResult>())
+                EndpointScanner.testSnis(account, snis, endpoint) { r ->
+                    val item = SniTestResult(r.sni, r.ok, r.message, r.pingMs)
+                    soFar.add(item)
+                    val sorted = soFar.sortedWith(compareByDescending<SniTestResult> { it.ok }.thenBy { it.pingMs ?: Int.MAX_VALUE })
+                    GambronState.setSniTestResults(sorted.toList())
+                }
             } catch (t: Throwable) {
                 GambronState.setSniTestResults(
-                    listOf(SniTestResult(input.ifBlank { MasqueTlsConfig.DEFAULT_MASQUE_SNI }, false, t.message ?: "خطای نامشخص"))
+                    listOf(SniTestResult(input.ifBlank { MasqueTlsConfig.DEFAULT_MASQUE_SNI }, false, t.message ?: "error"))
                 )
             } finally {
                 GambronState.setSniTesting(false)

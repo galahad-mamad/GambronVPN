@@ -13,12 +13,20 @@ import javax.net.ssl.SSLSocket
 object MasqueTlsConfig {
 
 
-    const val DEFAULT_MASQUE_SNI = "www.python.org"
+    const val DEFAULT_MASQUE_SNI = "stackoverflow.com"
 
+    val PREFERRED_SNI_FALLBACKS: List<String> = listOf(
+        "stackoverflow.com",
+        "chess.com",
+        "covered.ir"
+    )
 
     val SNI_WHITELIST: List<String> = listOf(
-        "www.python.org",
+        "stackoverflow.com",
+        "chess.com",
+        "covered.ir",
         "www.speedtest.net",
+        "www.python.org",
         "www.debian.org",
         "www.kernel.org",
         "www.gitlab.com",
@@ -27,18 +35,76 @@ object MasqueTlsConfig {
         "substack.com",
         "researchgate.net",
         "notion.com",
-        "chess.com",
         "patreon.com",
         "ipify.org",
         "hcaptcha.com",
         "perplexity.ai",
-        "stackoverflow.com",
         "serverfault.com",
         "superuser.com",
         "npmjs.com",
         "pnpm.io",
         "tailwindcss.com",
-        "rust-lang.org"
+        "rust-lang.org",
+        "www.cloudflare.com",
+        "cdnjs.cloudflare.com",
+        "developers.cloudflare.com",
+        "one.one.one.one",
+        "www.medium.com",
+        "medium.com",
+        "gitlab.com",
+        "github.com",
+        "www.github.com",
+        "raw.githubusercontent.com",
+        "www.udemy.com",
+        "udemy.com",
+        "www.coursera.org",
+        "coursera.org",
+        "www.canva.com",
+        "canva.com",
+        "www.figma.com",
+        "figma.com",
+        "www.shopify.com",
+        "shopify.com",
+        "www.zendesk.com",
+        "zendesk.com",
+        "discord.com",
+        "www.discord.com",
+        "www.reddit.com",
+        "reddit.com",
+        "www.quora.com",
+        "quora.com",
+        "www.atlassian.com",
+        "atlassian.com",
+        "bitbucket.org",
+        "www.bitbucket.org",
+        "trello.com",
+        "www.trello.com",
+        "slack.com",
+        "www.slack.com",
+        "openai.com",
+        "www.openai.com",
+        "api.openai.com",
+        "claude.ai",
+        "www.anthropic.com",
+        "anthropic.com",
+        "www.digitalocean.com",
+        "digitalocean.com",
+        "www.linode.com",
+        "linode.com",
+        "vultr.com",
+        "www.vultr.com",
+        "www.ibm.com",
+        "ibm.com",
+        "www.crunchbase.com",
+        "crunchbase.com",
+        "www.ycombinator.com",
+        "news.ycombinator.com",
+        "ycombinator.com",
+        "www.producthunt.com",
+        "producthunt.com",
+        "www.notion.so",
+        "notion.so",
+        "radar.cloudflare.com"
     )
 
 
@@ -116,10 +182,28 @@ object MasqueTlsConfig {
 
 
     fun sniCandidates(preferred: String? = null): List<String> {
-        val primary = masqueSniOf(preferred).getOrNull()
-        val result = LinkedHashSet<String>(SNI_CANDIDATES.size + 1)
-        if (primary != null) result.add(primary)
+        val manual = parseSniList(preferred)
+        val result = LinkedHashSet<String>(SNI_CANDIDATES.size + manual.size + 8)
+        result.addAll(manual)
+        result.addAll(PREFERRED_SNI_FALLBACKS)
         result.addAll(SNI_CANDIDATES)
+        return result.toList()
+    }
+
+    fun parseSniList(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',', '\n', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .mapNotNull { masqueSniOf(it).getOrNull() }
+            .distinct()
+    }
+
+    fun buildSniCandidatesFromList(userList: List<String>, fallback: List<String> = SNI_CANDIDATES): List<String> {
+        val result = LinkedHashSet<String>(userList.size + fallback.size)
+        result.addAll(userList)
+        result.addAll(PREFERRED_SNI_FALLBACKS)
+        result.addAll(fallback)
         return result.toList()
     }
 

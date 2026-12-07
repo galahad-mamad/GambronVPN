@@ -15,6 +15,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.IOException
 import java.security.KeyPair
 import java.security.PrivateKey
@@ -220,16 +224,15 @@ object EndpointScanner {
                     onDisconnected = { packets.close() }
                 )
                 if (deepDataCheck) {
-                    val probe = DataPlaneProbe.buildDnsProbePacket(identity.localIpv4)
-                    tunnel.sendPacket(probe, probe.size)
-                    val gotData = withTimeoutOrNull(1_800L) {
-                        while (isActive) {
-                            val pkt = packets.receiveCatching().getOrNull() ?: return@withTimeoutOrNull false
-                            if (HpackSupport.looksLikeIpPacket(pkt)) return@withTimeoutOrNull true
-                        }
-                        false
-                    } ?: false
-                    if (!gotData) throw IOException("CONNECT-IP data probe timed out")
+                    val verified = withTimeoutOrNull(7_500L) {
+                        DataPlaneProbe.verifyBulkData(
+                            localIpv4 = identity.localIpv4,
+                            sendPacket = { pkt -> tunnel.sendPacket(pkt, pkt.size) },
+                            incomingPackets = packets,
+                            timeoutMs = 6_500L
+                        )
+                    }
+                    if (verified == null) throw IOException("CONNECT-IP bulk probe failed")
                 }
             } ?: return@coroutineScope null
 
@@ -246,7 +249,8 @@ object EndpointScanner {
             )
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.w("GambronSni", "probe $sni via $ip:$port failed: ${t.message}")
             null
         } finally {
             runCatching { packets.close() }
@@ -279,43 +283,78 @@ object EndpointScanner {
     }
 
 
+    suspend fun findWorkingSnis(
+        account: MasqueAccount?,
+        snis: List<String>,
+        endpointHint: String? = null,
+        limit: Int = 3
+    ): List<SniProbeResult> {
+        val results = testSnis(account, snis, endpointHint)
+        return results.filter { it.ok }.sortedBy { it.pingMs ?: Int.MAX_VALUE }.take(limit)
+    }
+
     suspend fun testSnis(
         account: MasqueAccount?,
         snis: List<String>,
-        endpointHint: String? = null
+        endpointHint: String? = null,
+        onResult: ((SniProbeResult) -> Unit)? = null
     ): List<SniProbeResult> = withContext(Dispatchers.IO) {
         val identity = identityOf(account)
         val endpoints = buildList {
             endpointHint?.let { h -> WarpEndpoint.parse(h)?.let { add(it.host to it.port) } }
-            addAll(candidates(ScanDepth.QUICK).take(6))
-        }.distinct().take(6)
+            addAll(candidates(ScanDepth.QUICK).take(2))
+        }.distinct().take(2)
         if (endpoints.isEmpty()) {
-            return@withContext snis.map { SniProbeResult(it, false, "هیچ سروری برای تست پیدا نشد") }
+            val all = snis.map { SniProbeResult(it, false, "سرور آزمایشی پیدا نشد") }
+            all.forEach { onResult?.invoke(it) }
+            return@withContext all
         }
 
-        snis.map { sni ->
-            var lastError: String? = null
-            var ok: SniProbeResult? = null
-            for ((ip, port) in endpoints) {
-                val res = probeOnce(
-                    ip = ip,
-                    port = port,
-                    identity = identity,
-                    useH3 = false,
-                    deepDataCheck = true,
-                    timeoutMs = 6_000L,
-                    sni = sni,
-                    callbackExec = null,
-                    datagramExec = null
-                )
-                if (res != null) {
-                    ok = SniProbeResult(sni, true, "سالم (دیتا دریافت شد)", res.pingMs)
-                    break
-                } else {
-                    lastError = "اتصال/دیتا ناموفق"
+        val sem = Semaphore(10)
+        coroutineScope {
+            snis.map { sni ->
+                async {
+                    sem.withPermit {
+                        var lastError: String? = null
+                        var ok: SniProbeResult? = null
+                        for ((ip, port) in endpoints) {
+                            val res = withTimeoutOrNull(15_000L) {
+                                probeOnce(
+                                    ip = ip,
+                                    port = port,
+                                    identity = identity,
+                                    useH3 = false,
+                                    deepDataCheck = true,
+                                    timeoutMs = 7_000L,
+                                    sni = sni,
+                                    callbackExec = null,
+                                    datagramExec = null
+                                ) ?: probeOnce(
+                                    ip = ip,
+                                    port = port,
+                                    identity = identity,
+                                    useH3 = true,
+                                    deepDataCheck = true,
+                                    timeoutMs = 7_000L,
+                                    sni = sni,
+                                    callbackExec = null,
+                                    datagramExec = null
+                                )
+                            }
+                            if (res != null) {
+                                ok = SniProbeResult(sni, true, "دانلود واقعی داده", res.pingMs)
+                                break
+                            } else {
+                                lastError = "بدون پاسخ واقعی"
+                            }
+                        }
+                        val result = ok ?: SniProbeResult(sni, false, lastError ?: "بدون پاسخ واقعی")
+                        android.util.Log.i("GambronSni", "sni=$sni ok=${result.ok} ping=${result.pingMs} msg=${result.message}")
+                        onResult?.invoke(result)
+                        result
+                    }
                 }
-            }
-            ok ?: SniProbeResult(sni, false, lastError ?: "ناموفق")
+            }.awaitAll()
         }
     }
 
